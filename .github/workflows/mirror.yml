@@ -1,0 +1,169 @@
+name: Mirror official CrossDesk images to GHCR
+
+on:
+  # 手动执行，也可以指定版本
+  workflow_dispatch:
+    inputs:
+      crossdesk_tag:
+        description: "CrossDesk version, e.g. v1.1.45; leave blank for latest stable release"
+        required: false
+        type: string
+        default: ""
+
+  # 每天自动检查一次官方最新正式版
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: crossdesk-image-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 安装镜像复制和 JSON 解析工具
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo jq
+
+      # 2. 获取 CrossDesk 最新正式版本及其指定的 Coturn 镜像
+      - name: Resolve upstream versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ github.event.inputs.crossdesk_tag || '' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            TAG="$REQUESTED_TAG"
+          else
+            TAG="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/kunkundi/crossdesk-server/releases/latest \
+              | jq -er '.tag_name')"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid CrossDesk release tag: $TAG"
+            exit 1
+          fi
+
+          ENV_URL="https://raw.githubusercontent.com/kunkundi/crossdesk-server/${TAG}/.env.example"
+
+          COTURN_REF="$(curl -fsSL "$ENV_URL" \
+            | awk -F= '$1=="COTURN_IMAGE" {sub(/^[^=]*=/,""); print; exit}')"
+
+          if [[ ! "$COTURN_REF" =~ ^coturn/coturn:([A-Za-z0-9._-]+)@sha256:([0-9a-f]{64})$ ]]; then
+            echo "Invalid official Coturn image reference: $COTURN_REF"
+            exit 1
+          fi
+
+          COTURN_TAG="${BASH_REMATCH[1]}"
+          COTURN_DIGEST="sha256:${BASH_REMATCH[2]}"
+
+          OWNER_LC="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" \
+            | tr '[:upper:]' '[:lower:]')"
+
+          {
+            echo "CROSSDESK_TAG=$TAG"
+            echo "COTURN_TAG=$COTURN_TAG"
+            echo "COTURN_DIGEST=$COTURN_DIGEST"
+            echo "OWNER_LC=$OWNER_LC"
+          } >> "$GITHUB_ENV"
+
+          echo "CrossDesk: $TAG"
+          echo "Coturn: $COTURN_REF"
+          echo "GHCR owner: $OWNER_LC"
+
+      # 3. 登录自己的 GHCR
+      - name: Login to GHCR
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          printf '%s' "$GHCR_TOKEN" | \
+            skopeo login ghcr.io \
+              --username "$GHCR_USER" \
+              --password-stdin
+
+      # 4. 同步 CrossDesk 官方镜像
+      - name: Mirror CrossDesk Server
+        run: |
+          set -euo pipefail
+
+          SRC="docker://docker.io/crossdesk/crossdesk-server:${CROSSDESK_TAG}"
+          DST="docker://ghcr.io/${OWNER_LC}/crossdesk-server:${CROSSDESK_TAG}"
+
+          SRC_DIGEST="$(skopeo inspect --raw "$SRC" \
+            | sha256sum | awk '{print $1}')"
+
+          echo "Source digest: $SRC_DIGEST"
+
+          skopeo copy \
+            --all \
+            --preserve-digests \
+            "$SRC" "$DST"
+
+          DST_DIGEST="$(skopeo inspect --raw "$DST" \
+            | sha256sum | awk '{print $1}')"
+
+          echo "Destination digest: $DST_DIGEST"
+
+          if [[ "$SRC_DIGEST" != "$DST_DIGEST" ]]; then
+            echo "CrossDesk digest mismatch!"
+            exit 1
+          fi
+
+          echo "CrossDesk image verified."
+
+      # 5. 同步 CrossDesk 官方指定的 Coturn 镜像
+      - name: Mirror Coturn
+        run: |
+          set -euo pipefail
+
+          SRC="docker://docker.io/coturn/coturn@${COTURN_DIGEST}"
+          DST="docker://ghcr.io/${OWNER_LC}/coturn:${COTURN_TAG}"
+
+          SRC_DIGEST="$(skopeo inspect --raw "$SRC" \
+            | sha256sum | awk '{print $1}')"
+
+          echo "Source digest: $SRC_DIGEST"
+
+          skopeo copy \
+            --all \
+            --preserve-digests \
+            "$SRC" "$DST"
+
+          DST_DIGEST="$(skopeo inspect --raw "$DST" \
+            | sha256sum | awk '{print $1}')"
+
+          echo "Destination digest: $DST_DIGEST"
+
+          if [[ "$SRC_DIGEST" != "$DST_DIGEST" ]]; then
+            echo "Coturn digest mismatch!"
+            exit 1
+          fi
+
+          echo "Coturn image verified."
+
+      # 6. 输出同步报告
+      - name: Summary
+        run: |
+          {
+            echo "## CrossDesk image mirror completed"
+            echo ""
+            echo "- CrossDesk: ghcr.io/${OWNER_LC}/crossdesk-server:${CROSSDESK_TAG}"
+            echo "- Coturn: ghcr.io/${OWNER_LC}/coturn:${COTURN_TAG}@${COTURN_DIGEST}"
+            echo ""
+            echo "Both images passed digest verification."
+          } >> "$GITHUB_STEP_SUMMARY"
